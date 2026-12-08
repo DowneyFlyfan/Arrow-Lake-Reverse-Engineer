@@ -1,0 +1,68 @@
+[default_config]
+assembler = "nasm"
+instruction_set = "x86/x86-64"
+
+[opts]
+compiler = "nasm" 
+diagnostics = true
+default_diagnostics = false
+compile_flags_txt = []
+
+[[project]]
+path = "Yufan/3_1_1_BTB_branch_type"
+assembler = "nasm"
+instruction_set = "x86/x86-64"
+
+[project.opts]
+compiler = "nasm"
+compile_flags_txt = [
+        "-f", "elf64",
+        "-o", "b64.o",
+        "-iutils/src_pmc",
+        "-Dcounters=320,205,206",
+        "-Dmeasure_data=1",
+        "-Dmeasure_target_correct=0",
+        "-Dmeasure_target_malicious=0",
+        "-Dsec_attacker_dbranch_addr=0x101000000",
+        "-Dsec_attacker_ibranch_addr=0x201000000",
+        "-Duse_dbranch=0",
+        "-Duse_ibranch=1",
+        "-Drepeat1_input=1000",
+        "-PBTB_branch_type.nasm",
+        "utils/src_pmc/TemplateB64.nasm"
+]
+
+[[project]]
+path = "Yufan/3_2_2_IBP_associativity_lite"
+assembler = "nasm"
+instruction_set = "x86/x86-64"
+
+[project.opts]
+compiler = "nasm"
+compile_flags_txt = [
+        "-f", "elf64",
+        "-o", "b64.o",
+        "-Dcounters=205,206",
+        "-Dpc_flip_bit=13",
+        "-Dnum_ibranch=20",
+        "-PIBP_associativity_lite.nasm",
+        "utils/src_pmc/TemplateB64.nasm"
+]
+
+[[project]]
+path = "Yufan/BTB_Associativity_Index_Tag"
+assembler = "nasm"
+instruction_set = "x86/x86-64"
+
+[project.opts]
+compiler = "nasm"
+compile_flags_txt = [
+        "-f", "elf64",
+        "-o", "b64.o",
+        "-Dcounters=205,206",
+        "-Dpc_flip_bit=13",
+        "-Dnum_ibranch=20",
+        "-Dnum_evict_branches=64",
+        "-Pbtb_associativity.nasm",
+        "utils/src_pmc/TemplateB64.nasm"
+]
