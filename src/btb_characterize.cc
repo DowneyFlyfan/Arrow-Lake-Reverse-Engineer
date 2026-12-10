@@ -28,7 +28,7 @@ constexpr size_t kMaxContigBytes = 32ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxSparsePages = 512;
 constexpr int64_t kMaxRel32 = 0x7EFE0000LL;
 
-enum class CharMode { kCapacity, kMatrix, kAssoc, kAll };
+enum class CharMode { kCapacity, kMatrix, kAssoc, kTiers, kHash, kAll };
 
 struct Config {
     CharMode mode = CharMode::kAll;
@@ -325,9 +325,303 @@ void run_assoc_sweep(PmcSession& pmc, int max_assoc_n, int repeats) {
     }
 }
 
+RingMetrics run_addr_ring(PmcSession& pmc,
+                          const std::vector<uintptr_t>& addrs,
+                          int repeats) {
+    RingMetrics out{};
+    const size_t n = addrs.size();
+    if (n < 2 || n > kMaxSparsePages) {
+        return out;
+    }
+
+    FixedPageMapper sparse;
+    uint8_t jmp_buf[5]{};
+    for (size_t i = 0; i + 1 < n; ++i) {
+        const int64_t disp = static_cast<int64_t>(addrs[i + 1]) -
+                             static_cast<int64_t>(addrs[i] + 5ULL);
+        if (std::abs(disp) > kMaxRel32) {
+            return out;
+        }
+        write_jmp_rel32(jmp_buf, static_cast<int32_t>(disp));
+        sparse.write_bytes(addrs[i], jmp_buf, sizeof(jmp_buf));
+    }
+
+    const int64_t back_disp = static_cast<int64_t>(addrs[0]) -
+                              static_cast<int64_t>(addrs[n - 1] + 9ULL);
+    if (std::abs(back_disp) > kMaxRel32) {
+        return out;
+    }
+    uint8_t tail_buf[10]{};
+    write_loop_tail(tail_buf, static_cast<int32_t>(back_disp));
+    sparse.write_bytes(addrs[n - 1], tail_buf, sizeof(tail_buf));
+    sparse.finalize_rx();
+
+    const RingFn entry = reinterpret_cast<RingFn>(addrs[0]);
+    const uint64_t warmup_rounds = std::max<uint64_t>(16ULL, 2000ULL / n);
+    const uint64_t rounds = std::max<uint64_t>(100ULL, 150000ULL / n);
+    const double expected_br =
+        static_cast<double>(rounds) * static_cast<double>(n);
+    const bool use_fast = pmc.can_fast_rdpmc();
+
+    entry(warmup_rounds);
+
+    std::vector<double> cyc_samples;
+    std::vector<double> bac_samples;
+    std::vector<double> tak_samples;
+    cyc_samples.reserve(static_cast<size_t>(repeats));
+
+    for (int r = 0; r < repeats; ++r) {
+        const PmcSample start =
+            use_fast ? pmc.sample_start_fast_3() : pmc.sample_start();
+        entry(rounds);
+        const PmcSample delta =
+            use_fast ? pmc.sample_end_fast_3(start) : pmc.sample_end(start);
+
+        cyc_samples.push_back(static_cast<double>(delta.counters[0]) /
+                              expected_br);
+        bac_samples.push_back(100.0 * static_cast<double>(delta.counters[1]) /
+                              expected_br);
+        tak_samples.push_back(static_cast<double>(delta.counters[2]) /
+                              expected_br);
+    }
+
+    auto median_of = [](std::vector<double>& v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+
+    out.cycles_per_br = median_of(cyc_samples);
+    out.baclear_pct = median_of(bac_samples);
+    out.taken_ratio = median_of(tak_samples);
+    out.valid = true;
+    return out;
+}
+
+void run_tiers_sweep(PmcSession& pmc, bool is_atom, int repeats) {
+    static constexpr size_t kTierGrid[] = {
+        16,   24,   32,   48,   64,   80,   96,   112,  128,  160,
+        192,  224,  256,  288,  320,  384,  448,  512,  640,  768,
+        1024, 1280, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 7168,
+        8192, 10240, 12288, 14336,
+    };
+
+    std::cout << "\n=== BTB L0/L1/L2 Tier Latency Knees (k=4..16) ===\n";
+    if (!is_atom) {
+        std::cout << std::setw(8) << "Stride" << std::setw(10) << "L0->L1"
+                  << std::setw(10) << "L1->L2" << std::setw(10) << "L2_Evict"
+                  << "\n";
+    } else {
+        std::cout << std::setw(8) << "Stride" << std::setw(10) << "L1->L2"
+                  << std::setw(10) << "L2_Evict" << "\n";
+    }
+
+    for (int k = 4; k <= 16; ++k) {
+        const size_t stride = 1ULL << k;
+        size_t l0_knee = 0;
+        size_t l1_knee = 0;
+        size_t l2_evict = 0;
+
+        for (size_t n : kTierGrid) {
+            const RingMetrics m = run_ring_once(pmc, n, stride, repeats);
+            if (!m.valid) {
+                break;
+            }
+            if (!is_atom) {
+                if (l0_knee == 0 && n >= 16 && m.cycles_per_br > 1.45 &&
+                    m.baclear_pct < 5.0) {
+                    l0_knee = n;
+                }
+                if (l1_knee == 0 && m.cycles_per_br > 2.55 &&
+                    m.baclear_pct < 5.0) {
+                    l1_knee = n;
+                }
+            } else {
+                if (l1_knee == 0 && m.cycles_per_br > 1.35 &&
+                    m.baclear_pct < 5.0) {
+                    l1_knee = n;
+                }
+            }
+            if (l2_evict == 0 && m.baclear_pct > 10.0) {
+                l2_evict = n;
+                break;
+            }
+        }
+
+        if (!is_atom) {
+            std::cout << std::setw(8) << format_stride(stride) << std::setw(10)
+                      << l0_knee << std::setw(10) << l1_knee << std::setw(10)
+                      << l2_evict << "\n";
+        } else {
+            std::cout << std::setw(8) << format_stride(stride) << std::setw(10)
+                      << l1_knee << std::setw(10) << l2_evict << "\n";
+        }
+    }
+
+    static constexpr int kFineStrides[] = {10, 11, 12, 13, 14, 15, 16};
+    const int fine_max_n = is_atom ? 20 : 32;
+    std::cout << "\n=== Fine Latency Sweep (N=1.." << fine_max_n << ") ===\n";
+    for (int k : kFineStrides) {
+        const size_t stride = 1ULL << k;
+        std::cout << "\n-- Stride " << format_stride(stride) << " (2^" << k
+                  << ") --\n";
+        for (int n = 1; n <= fine_max_n; ++n) {
+            const RingMetrics m =
+                run_ring_once(pmc, static_cast<size_t>(n), stride, repeats);
+            if (!m.valid) {
+                break;
+            }
+            std::cout << "  N=" << std::setw(2) << n
+                      << "  Cyc/Br=" << std::fixed << std::setprecision(2)
+                      << std::setw(6) << m.cycles_per_br
+                      << "  BAClear=" << std::setw(6) << m.baclear_pct << "%\n";
+        }
+    }
+}
+
+bool build_hash_ring_addrs(uintptr_t base,
+                           size_t ways,
+                           size_t probes,
+                           size_t same_set_stride,
+                           int tag_bits,
+                           uint64_t mask,
+                           std::vector<uintptr_t>& out_addrs) {
+    const uint64_t tag_mask = (1ULL << tag_bits) - 1ULL;
+    std::vector<uintptr_t> evicts;
+    std::vector<uint64_t> used_tags;
+    evicts.reserve(ways);
+    used_tags.reserve(ways + probes);
+
+    for (size_t i = 0; i < ways; ++i) {
+        const uintptr_t addr = base + i * same_set_stride;
+        evicts.push_back(addr);
+        used_tags.push_back(addr & tag_mask);
+    }
+
+    auto fits = [&](uintptr_t candidate, const std::vector<uintptr_t>& pvec) {
+        if (candidate < 0x1000000ULL || candidate > 0x70000000ULL) {
+            return false;
+        }
+        const uint64_t cand_tag = candidate & tag_mask;
+        for (uint64_t t : used_tags) {
+            if (cand_tag == t) {
+                return false;
+            }
+        }
+        for (uintptr_t e : evicts) {
+            const uintptr_t diff =
+                (candidate > e) ? (candidate - e) : (e - candidate);
+            if (diff < 16ULL) {
+                return false;
+            }
+        }
+        for (uintptr_t p : pvec) {
+            const uintptr_t diff =
+                (candidate > p) ? (candidate - p) : (p - candidate);
+            if (diff < 8ULL) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<uintptr_t> probe_addrs;
+    probe_addrs.reserve(probes);
+    for (size_t m = ways + 8; probe_addrs.size() < probes && m < 4096; ++m) {
+        const uintptr_t cand = (base + m * same_set_stride) ^ mask;
+        if (fits(cand, probe_addrs)) {
+            probe_addrs.push_back(cand);
+            used_tags.push_back(cand & tag_mask);
+        }
+    }
+    if (probe_addrs.size() < probes) {
+        return false;
+    }
+
+    // Order: probes first (5B jmp each), evicts last (final eviction has 10B tail)
+    out_addrs.clear();
+    out_addrs.insert(out_addrs.end(), probe_addrs.begin(), probe_addrs.end());
+    out_addrs.insert(out_addrs.end(), evicts.begin(), evicts.end());
+    return true;
+}
+
+void run_hash_sweep(PmcSession& pmc, bool is_atom, int repeats) {
+    constexpr uintptr_t kHashBase = 0x10000020ULL;
+    const size_t ways = is_atom ? 8 : 24;
+    const size_t probes = is_atom ? 4 : 8;
+    const size_t same_set_stride = is_atom ? 65536ULL : 8192ULL;
+    const int tag_bits = is_atom ? 26 : 22;
+
+    std::cout << "\n=== BTB Set-Index Hash & XOR-Fold Scan ===\n";
+    std::cout << "  ways=" << ways << ", probes=" << probes
+              << ", same_set_stride=" << format_stride(same_set_stride)
+              << ", tag_bits=" << tag_bits << "\n";
+
+    std::vector<uintptr_t> addrs;
+    if (!build_hash_ring_addrs(kHashBase, ways, probes, same_set_stride,
+                               tag_bits, 0ULL, addrs)) {
+        throw std::runtime_error("Failed to build baseline hash ring");
+    }
+    const RingMetrics base_m = run_addr_ring(pmc, addrs, repeats);
+    std::cout << "  Baseline (mask=0): BAClear=" << std::fixed
+              << std::setprecision(2) << base_m.baclear_pct
+              << "%, Cyc/Br=" << base_m.cycles_per_br
+              << ", Taken/Exp=" << std::setprecision(3) << base_m.taken_ratio
+              << "\n";
+
+    std::cout << "\n-- Phase 1: Single-Bit Scan (a = 3..25) --\n";
+    std::cout << std::setw(6) << "Bit" << std::setw(11) << "Cyc/Br"
+              << std::setw(12) << "BAClear%" << "  Role\n";
+
+    std::vector<int> index_bits;
+    for (int a = 3; a <= 25; ++a) {
+        const uint64_t mask = 1ULL << a;
+        if (!build_hash_ring_addrs(kHashBase, ways, probes, same_set_stride,
+                                   tag_bits, mask, addrs)) {
+            std::cout << std::setw(6) << a << "  SKIP (address conflict)\n";
+            continue;
+        }
+        const RingMetrics m = run_addr_ring(pmc, addrs, repeats);
+        const char* role = (m.baclear_pct < 5.0)
+                               ? "INDEX"
+                               : ((m.baclear_pct > 20.0) ? "SAME-SET"
+                                                         : "PARTIAL");
+        if (m.baclear_pct < 20.0) {
+            index_bits.push_back(a);
+        }
+        std::cout << std::setw(6) << a << std::setw(11) << std::fixed
+                  << std::setprecision(2) << m.cycles_per_br << std::setw(11)
+                  << m.baclear_pct << "%  " << role << "\n";
+    }
+
+    std::cout << "\n-- Phase 2: Pairwise XOR-Fold Scan --\n";
+    std::vector<std::pair<int, int>> folds;
+    for (size_t i = 0; i < index_bits.size(); ++i) {
+        const int a = index_bits[i];
+        for (int b = a + 1; b <= 25; ++b) {
+            const uint64_t mask = (1ULL << a) | (1ULL << b);
+            if (!build_hash_ring_addrs(kHashBase, ways, probes, same_set_stride,
+                                       tag_bits, mask, addrs)) {
+                continue;
+            }
+            const RingMetrics m = run_addr_ring(pmc, addrs, repeats);
+            if (m.baclear_pct > 15.0) {
+                folds.emplace_back(a, b);
+                std::cout << "  FOLD (" << std::setw(2) << a << ", "
+                          << std::setw(2) << b << "): BAClear=" << std::fixed
+                          << std::setprecision(2) << m.baclear_pct
+                          << "%, Cyc/Br=" << m.cycles_per_br << "\n";
+            }
+        }
+    }
+    if (folds.empty()) {
+        std::cout << "  No pairwise XOR folds detected across bits 3..25 "
+                     "(linear index bits confirmed).\n";
+    }
+}
+
 void print_usage(const char* prog) {
     std::cout << "Usage: " << prog << " [options]\n"
-              << "  --mode capacity|matrix|assoc|all  (default: all)\n"
+              << "  --mode capacity|matrix|assoc|tiers|hash|all  (default: all)\n"
               << "  --core <id>                       CPU core ID (default: 4)\n"
               << "  --counters <c0,c1,c2>             Override cycles,baclear,taken IDs\n"
               << "  --stride <bytes>                  Capacity sweep stride (default: 16)\n"
@@ -359,6 +653,10 @@ Config parse_args(int argc, char* argv[]) {
                 cfg.mode = CharMode::kMatrix;
             } else if (m == "assoc") {
                 cfg.mode = CharMode::kAssoc;
+            } else if (m == "tiers") {
+                cfg.mode = CharMode::kTiers;
+            } else if (m == "hash") {
+                cfg.mode = CharMode::kHash;
             } else if (m == "all") {
                 cfg.mode = CharMode::kAll;
             } else {
@@ -420,6 +718,12 @@ int main(int argc, char* argv[]) {
         }
         if (cfg.mode == CharMode::kAssoc || cfg.mode == CharMode::kAll) {
             run_assoc_sweep(pmc, cfg.max_assoc_n, cfg.repeats);
+        }
+        if (cfg.mode == CharMode::kTiers) {
+            run_tiers_sweep(pmc, is_atom, cfg.repeats);
+        }
+        if (cfg.mode == CharMode::kHash) {
+            run_hash_sweep(pmc, is_atom, cfg.repeats);
         }
 
         arrow_lake::restore_normal_priority();

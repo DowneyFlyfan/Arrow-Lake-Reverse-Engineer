@@ -10,7 +10,9 @@ usage() {
 Usage: $0 [--all | <benchmark> [args...]]
 
 Benchmarks:
-  btb_characterize  Measure BTB capacity, associativity, and sets (P & E core)
+  btb_characterize  Measure BTB capacity, associativity, tiers, and hash
+  bpu_units         Measure RSB depth, IBP PHR length, and TAGE history
+  bpu_deep_probe    Deconfounded deep BPU structure probes (BTB/PHR/IBP/TAGE/RSB)
   btb_index_assoc   Sweep BTB index bits, associativity, or bit-pair folding
   ibp_associativity Sweep indirect branch count with identical PHR
   btb_hit           Measure IBP hit/miss under BTB hit
@@ -43,7 +45,9 @@ if [[ ! -x "${BUILD_DIR}/btb_index_assoc" ]] ||
    [[ ! -x "${BUILD_DIR}/ibp_associativity" ]] ||
    [[ ! -x "${BUILD_DIR}/btb_hit" ]] ||
    [[ ! -x "${BUILD_DIR}/btb_miss" ]] ||
-   [[ ! -x "${BUILD_DIR}/btb_characterize" ]]; then
+   [[ ! -x "${BUILD_DIR}/btb_characterize" ]] ||
+   [[ ! -x "${BUILD_DIR}/bpu_units" ]] ||
+   [[ ! -x "${BUILD_DIR}/bpu_deep_probe" ]]; then
     "${SCRIPT_DIR}/build.sh"
 fi
 
